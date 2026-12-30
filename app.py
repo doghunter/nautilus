@@ -146,8 +146,10 @@ SOLAR_DB = os.environ.get("SOLAR_DB", "data/nautilus.db")
 GPSBUF_ARCHIVE = os.path.join(os.path.dirname(SOLAR_DB) or "data",
                               "gpsbuf-archive.log")
 
-# MAC addresses of the BLE sensors (required)
+# MAC addresses of the BLE sensors (BM6_MOTORE_MAC is optional for an engine battery)
 BM6_MAC = os.environ.get("BM6_MAC", "").upper()
+BM6_MOTORE_MAC = os.environ.get("BM6_MOTORE_MAC", "").upper()
+BM6_MOTORE_LABEL = os.environ.get("BM6_MOTORE_LABEL", "").strip()
 MPPT_MAC = os.environ.get("MPPT_MAC", "").upper()
 
 # BM6 AES-128 key (JeffWDH/bm6-battery-monitor): "leagend\xff\xfe0100009"
@@ -179,17 +181,22 @@ BM6_SOC_CURVES = {
     ],
 }
 BM6_BATTERY_TYPE = os.environ.get("BM6_BATTERY_TYPE", "").lower()
+# Optional engine-battery chemistry (default empty = native sensor SoC for lead-acid/AGM)
+BM6_MOTORE_BATTERY_TYPE = os.environ.get("BM6_MOTORE_BATTERY_TYPE", "").lower()
 
 # Temperature correction (deg C, added to the sensor value): the BM6 chip
 # self-heats and its internal temperature sits above ambient (the BM6 app
 # applies an equivalent calibration). Example: -18 for a chip that reads
 # 38 deg C when ambient is 20 deg C.
-BM6_TEMP_OFFSET = float(os.environ.get("BM6_TEMP_OFFSET", "0"))
+BM6_TEMP_OFFSET = float(os.environ.get("BM6_TEMP_OFFSET") or "0")
+BM6_MOTORE_TEMP_OFFSET = float(os.environ.get("BM6_MOTORE_TEMP_OFFSET") or "0")
 
 
 def estimate_soc(voltage, btype=None):
     """Interpolates SoC from rest voltage according to the battery-type curve."""
-    curve = BM6_SOC_CURVES.get(btype or BM6_BATTERY_TYPE)
+    if btype is None:
+        btype = BM6_BATTERY_TYPE
+    curve = BM6_SOC_CURVES.get(btype)
     if not curve or voltage is None:
         return None
     pts = sorted(curve)
@@ -1310,6 +1317,9 @@ def _cfg_float(name, default):
 
 _state = {
     "bm6": None,
+    "bm6_motore": None,
+    "bm6_motore_enabled": bool(BM6_MOTORE_MAC),
+    "bm6_motore_label": "",
     "mppt": None,
     "victron": None,
     "gps": None,
@@ -1359,41 +1369,55 @@ _bm6_keep = {}
 _bm6_dev_name = None   # cached BM6 peripheral name (avoids the 10.8 KB dump)
 _bm6_dev_id = ""       # cached BM6 peripheral .id (changes on KNOT reboot)
 
+_bm6_motore_keep = {}
+_bm6_motore_dev_name = None   # cached secondary BM6 peripheral name
+_bm6_motore_dev_id = ""       # cached secondary BM6 peripheral .id
+_bm6_gatt_meta = {}           # state_key -> {"last_notif": (id, time), "stale_cycles": int}
+_gatt_lock = threading.Lock()
+GATT_STAGGER_SECONDS = 4      # pause between BLE central operations on multiple BM6s
 
-def _bm6_retain(parsed):
-    """Keeps SoC/temperature/state from the last valid encrypted frame."""
-    global _bm6_keep
+
+def _bm6_retain_sensor(parsed, keep, battery_type, temp_offset):
+    """Keeps SoC/temperature/state/iBeacon fields across alternating frames and overlays GATT."""
     now = datetime.now().strftime("%H:%M:%S")
+    raw_temp = parsed.get("temperature")
     for key in ("soc", "temperature", "state", "state_code", "frame_voltage"):
-        kept = _bm6_keep.get(key)
+        kept = keep.get(key)
         if kept and kept.get("src") == "gatt":
-# GATT is the sensor's direct measurement: the adv does not overwrite it
+            # GATT is the sensor's direct measurement: the adv does not overwrite it
             parsed[key] = kept["value"]
             continue
         v = parsed.get(key)
         if v is not None:
-            _bm6_keep[key] = {"value": v, "seen": now}
+            keep[key] = {"value": v, "seen": now}
         elif kept:
             parsed[key] = kept["value"]
-    if _bm6_keep:
-        parsed["cached_fields_seen"] = _bm6_keep.get("soc", {}).get("seen", now)
-# voltage: the GATT read (real) takes precedence over everything;
-# then the encrypted frame, else nothing (the major is NOT the voltage)
-    vg = _bm6_keep.get("voltage_gatt", {}).get("value")
+    for bkey in ("major", "minor", "uuid"):
+        bv = parsed.get(bkey)
+        if bv not in (None, "", 0) or (bkey == "minor" and "ibeacon" in (parsed.get("frames") or [])):
+            keep[bkey] = {"value": bv, "seen": now}
+        elif bkey in keep and parsed.get(bkey) in (None, "", 0):
+            parsed[bkey] = keep[bkey]["value"]
+    if keep.get("soc"):
+        parsed["cached_fields_seen"] = keep["soc"].get("seen", now)
+    # voltage: the GATT read (real) takes precedence over everything;
+    # then the encrypted frame, else nothing (the major is NOT the voltage)
+    vg = keep.get("voltage_gatt", {}).get("value")
     if vg is not None:
         parsed["voltage"] = vg
         parsed["voltage_source"] = "gatt"
     elif parsed.get("frame_voltage") is not None:
         parsed["voltage"] = parsed["frame_voltage"]
         parsed["voltage_source"] = "adv-frame"
-    parsed["soc_est"] = estimate_soc(parsed.get("voltage"))
-    if parsed.get("temperature") is not None and BM6_TEMP_OFFSET:
-        parsed["temperature"] = round(parsed["temperature"] + BM6_TEMP_OFFSET)
-# BM6 signal: age of the last GATT read (None = never read). The
-# threshold follows the effective GATT cadence (Settings) plus a 120 s
-# grace: an older read means the sensor stopped transmitting (KNOT
-# offline, BM6 off or busy with another BLE connection).
-    seen = _bm6_keep.get("voltage_gatt", {}).get("seen_iso")
+    parsed["soc_est"] = estimate_soc(parsed.get("voltage"), btype=battery_type)
+    base_temp = keep.get("temperature", {}).get("value", raw_temp)
+    if base_temp is not None:
+        parsed["temperature"] = round(base_temp + temp_offset) if temp_offset else base_temp
+    # BM6 signal: age of the last GATT read (None = never read). The
+    # threshold follows the effective GATT cadence (Settings) plus a 120 s
+    # grace: an older read means the sensor stopped transmitting (KNOT
+    # offline, BM6 off or busy with another BLE connection).
+    seen = keep.get("voltage_gatt", {}).get("seen_iso")
     if seen:
         age = (datetime.now() - datetime.fromisoformat(seen)).total_seconds()
         parsed["gatt_age_s"] = int(age)
@@ -1402,6 +1426,17 @@ def _bm6_retain(parsed):
         parsed["gatt_age_s"] = None
         parsed["signal_ok"] = None
     return parsed
+
+
+def _bm6_retain(parsed):
+    """Keeps primary BM6 SoC/temperature/state from the last valid frame."""
+    return _bm6_retain_sensor(parsed, _bm6_keep, BM6_BATTERY_TYPE, BM6_TEMP_OFFSET)
+
+
+def _bm6_motore_retain(parsed):
+    """Keeps secondary (engine) BM6 SoC/temperature/state from the last valid frame."""
+    return _bm6_retain_sensor(parsed, _bm6_motore_keep,
+                              BM6_MOTORE_BATTERY_TYPE, BM6_MOTORE_TEMP_OFFSET)
 
 
 def fetch_gps():
@@ -1486,112 +1521,236 @@ def _gatt_get(path):
     return r.json()
 
 
-def fetch_bm6_gatt():
-    """Reads real-time data from the BM6 over GATT (RouterOS >= 7.12, central role).
+def _bm6_targets():
+    """Configured BM6 sensors: list of (state_key, mac, keep_dict, retain_fn)."""
+    targets = []
+    if BM6_MAC:
+        targets.append(("bm6", BM6_MAC, _bm6_keep, _bm6_retain))
+    if BM6_MOTORE_MAC and BM6_MOTORE_MAC != BM6_MAC:
+        targets.append(("bm6_motore", BM6_MOTORE_MAC, _bm6_motore_keep, _bm6_motore_retain))
+    return targets
 
-    Keeps the connection persistent: the BM6 sends real-time notifications on
-    fff4 only while connected with an active subscription. Reuses an existing
-    connection; on the first pass connect + subscribe + write of the command.
+
+def _get_bm6_cache(state_key):
+    if state_key == "bm6":
+        return _bm6_dev_name, _bm6_dev_id
+    return _bm6_motore_dev_name, _bm6_motore_dev_id
+
+
+def _set_bm6_cache(state_key, dev_name, dev_id):
+    global _bm6_dev_name, _bm6_dev_id, _bm6_motore_dev_name, _bm6_motore_dev_id
+    if state_key == "bm6":
+        _bm6_dev_name, _bm6_dev_id = dev_name, dev_id
+    else:
+        _bm6_motore_dev_name, _bm6_motore_dev_id = dev_name, dev_id
+
+
+def _match_gatt_conn(conns, mac, dev_name):
+    """Finds an active KNOT BLE connection matching a specific BM6 peripheral."""
+    mac_l = (mac or "").strip().lower()
+    name_l = (dev_name or "").strip().lower()
+    for c in conns:
+        cname = (c.get("name") or "").strip().lower()
+        cpdev = (c.get("pdev") or "").strip().lower()
+        if mac_l and (mac_l in cname or mac_l in cpdev):
+            return c
+        if name_l and (cname == name_l or cpdev == name_l):
+            return c
+    return None
+
+
+def _extract_bm6_async_frame(text, target_pdev, target_mac=""):
+    """Extracts the newest valid fff4 real-time notification for target_pdev.
+
+    Splits on '{".id":' so raw '{' or '}' bytes inside data-text cannot
+    truncate an entry, and filters strictly by pdev so two BM6 sensors
+    connected to the same KNOT never mix notifications.
     """
-    global _bm6_keep
-    try:
-        conns = _gatt_get("")
-        _mac_l = BM6_MAC.lower()
-# resolves the peripheral NAME: on RouterOS
-# connections the name field may be the device name, not the MAC.
-# The full peripheral dump (10.8 KB, every BLE device in range!) is only
-# needed for this: cache the name and re-read only when the connection
-# lookup fails with the cached name (device renamed / table changed).
-        global _bm6_dev_name, _bm6_dev_id
-        dev_name = _bm6_dev_name
-        conn = None
-        if dev_name:
-            conn = next((c for c in conns
-                        if _mac_l in (c.get("name") or "").lower()
-                        or _mac_l in (c.get("pdev") or "").lower()
-                        or (dev_name and dev_name in (c.get("name") or "").lower())), None)
-        if not dev_name or not conn:
-            r0 = requests.get(KNOT_URL, auth=requests.auth.HTTPBasicAuth(KNOT_USER, KNOT_PASS), timeout=15)
-            r0.raise_for_status()
-            dev = next((d for d in r0.json()
-                        if d.get("address", "").upper() == BM6_MAC and d.get("persist") == "true"), None)
-            if not dev:
-                log.warning("GATT: BM6 non presente nella tabella KNOT")
-                return
-            dev_name = (dev.get("name") or "").lower()
-            _bm6_dev_name = dev_name
-            _bm6_dev_id = dev.get(".id") or ""
-            conn = next((c for c in conns
-                        if _mac_l in (c.get("name") or "").lower()
-                        or _mac_l in (c.get("pdev") or "").lower()
-                        or (dev_name and dev_name in (c.get("name") or "").lower())), None)
-        conn = next((c for c in conns
-                     if _mac_l in (c.get("name") or "").lower()
-                     or _mac_l in (c.get("pdev") or "").lower()
-                     or (dev_name and dev_name in (c.get("name") or "").lower())), None)
-        if not conn:
-# not connected: connect (some KNOTs want the MAC, others the .id)
+    chunks = ['{".id":' + part for part in text.split('{".id":')[1:]]
+    if not chunks:
+        chunks = re.findall(r"\{[^{}]*\}", text)
+    tp = (target_pdev or "").strip().lower()
+    tm = (target_mac or "").strip().lower()
+    multi = bool(BM6_MAC and BM6_MOTORE_MAC and BM6_MAC != BM6_MOTORE_MAC)
+    last_frame = None
+    last_key = None
+    for entry in chunks:
+        if '"uuid":"fff4"' not in entry and '"uuid": "fff4"' not in entry:
+            continue
+        mp = re.search(r'"pdev"\s*:\s*"([^"]*)"', entry)
+        if mp:
+            ep = mp.group(1).strip().lower()
+            if ep != tp and not (tm and ep == tm):
+                continue
+        elif tp and multi:
+            continue
+        mh = re.search(r'"data-hex"\s*:\s*"([0-9A-Fa-f]+)"', entry)
+        if not mh or len(mh.group(1)) < 32:
+            continue
+        try:
+            dec = aes_cbc_decrypt(bytes.fromhex(mh.group(1)[:32]), BM6_KEY).hex()
+        except Exception:
+            continue
+        if dec.startswith("d15507"):
+            b = bytes.fromhex(dec)
+            if ((b[7] << 8) | b[8]) > 0:
+                mid = re.search(r'"\.id"\s*:\s*"([^"]*)"', entry)
+                mtm = re.search(r'"time"\s*:\s*"([^"]*)"', entry)
+                last_frame = b
+                last_key = (mid.group(1) if mid else "", mtm.group(1) if mtm else "")
+    return last_frame, last_key
+
+
+def _connect_bm6_peripheral(mac, dev_name, dev_id):
+    """Attempts BLE GATT connect trying KNOT name, MAC and .id with weak-RSSI retry."""
+    seen = set()
+    for cand in (dev_name, mac, dev_id):
+        c = (cand or "").strip()
+        if not c or c.lower() in seen:
+            continue
+        seen.add(c.lower())
+        for attempt in range(2):
             try:
-                _gatt_post("/connect", {"pdev": BM6_MAC})
+                _gatt_post("/connect", {"pdev": c})
+                return True
+            except requests.HTTPError as exc:
+                body = (exc.response.text if exc.response is not None else "") or ""
+                if attempt == 0 and "connection failed" in body.lower():
+                    # Valid pdev, radio missed an adv window (e.g. -80 dBm): brief backoff
+                    time.sleep(2.5)
+                    continue
+                break
             except Exception:
-                if _bm6_dev_id:
-                    try:
-                        _gatt_post("/connect", {"pdev": _bm6_dev_id})
-                    except Exception:
-                        pass   # already connected with another identifier: retry the match
-            time.sleep(2)
+                break
+    return False
+
+
+def fetch_bm6_gatt():
+    """Reads real-time data from configured BM6 sensors over GATT (central role).
+
+    Serializes BLE central operations under _gatt_lock, staggers multiple BM6
+    peripherals to avoid radio collisions on weak links (e.g. -80 dBm engine
+    bay), shares a single /connections/async-data read to minimize SIM traffic,
+    and isolates notifications by pdev.
+    """
+    targets = _bm6_targets()
+    if not targets:
+        return
+    with _gatt_lock:
+        try:
             conns = _gatt_get("")
-            conn = next((c for c in conns
-                         if _mac_l in (c.get("name") or "").lower()
-                         or _mac_l in (c.get("pdev") or "").lower()
-                         or (dev_name and dev_name in (c.get("name") or "").lower())), None)
-            if not conn:
-                log.warning("GATT: connect BM6 riuscito ma connessione assente")
-                return
-        pdev = conn.get("pdev") or conn["name"]
-# (re)enables notifications and re-issues the real-time command: idempotent
-        _gatt_post("/subscribe", {"pdev": pdev, "uuid": "fff4"})
-        _gatt_post("/write", {"pdev": pdev, "uuid": "fff3", "data-hex": BM6_GATT_CMD})
-        time.sleep(3)
-        raw = requests.get(KNOT_GATT + "/async-data",
-                           auth=requests.auth.HTTPBasicAuth(KNOT_USER, KNOT_PASS), timeout=20)
-        raw.raise_for_status()
-        text = raw.content.decode("utf-8", "replace")
-        import re as _re
-# BM6 notifications (fff4): decrypt, keep the last valid one with voltage
-        last = None
-        for entry in _re.findall(r"\{[^{}]*\}", text):
-            if '"uuid":"fff4"' not in entry:
-                continue
-            mh = _re.search(r'"data-hex":"([0-9A-Fa-f]+)"', entry)
-            if not mh or len(mh.group(1)) < 32:
-                continue
+        except Exception as exc:
+            log.warning("BM6 GATT connection list failed: %s", exc)
+            return
+        peripherals = None
+        active_reads = []
+        for idx, (state_key, mac, keep, retain_fn) in enumerate(targets):
+            if idx > 0 and GATT_STAGGER_SECONDS > 0:
+                time.sleep(GATT_STAGGER_SECONDS)
             try:
-                dec = aes_cbc_decrypt(bytes.fromhex(mh.group(1)[:32]), BM6_KEY).hex()
-            except Exception:
+                dev_name, dev_id = _get_bm6_cache(state_key)
+                conn = _match_gatt_conn(conns, mac, dev_name)
+                if not dev_name or not conn:
+                    if peripherals is None:
+                        r0 = requests.get(
+                            KNOT_URL,
+                            auth=requests.auth.HTTPBasicAuth(KNOT_USER, KNOT_PASS),
+                            timeout=15,
+                        )
+                        r0.raise_for_status()
+                        peripherals = r0.json()
+                    dev = next(
+                        (d for d in peripherals
+                         if d.get("address", "").upper() == mac
+                         and d.get("persist") == "true"),
+                        None,
+                    ) or next(
+                        (d for d in peripherals
+                         if d.get("address", "").upper() == mac),
+                        None,
+                    )
+                    if not dev:
+                        log.warning("BM6 GATT (%s): %s not present in KNOT table", state_key, mac)
+                        continue
+                    dev_name = dev.get("name") or ""
+                    dev_id = dev.get(".id") or ""
+                    _set_bm6_cache(state_key, dev_name, dev_id)
+                    conn = _match_gatt_conn(conns, mac, dev_name)
+                if not conn:
+                    _connect_bm6_peripheral(mac, dev_name, dev_id)
+                    time.sleep(2)
+                    conns = _gatt_get("")
+                    conn = _match_gatt_conn(conns, mac, dev_name)
+                    if not conn:
+                        log.warning("BM6 GATT (%s): %s connection not established", state_key, mac)
+                        continue
+                pdev = conn.get("pdev") or conn["name"]
+                _gatt_post("/subscribe", {"pdev": pdev, "uuid": "fff4"})
+                _gatt_post("/write", {"pdev": pdev, "uuid": "fff3", "data-hex": BM6_GATT_CMD})
+                active_reads.append((state_key, mac, pdev, keep, retain_fn))
+            except Exception as exc:
+                log.warning("BM6 GATT (%s) setup failed: %s", state_key, exc)
+                _set_bm6_cache(state_key, None, "")
+        if not active_reads:
+            return
+        time.sleep(3)
+        try:
+            raw = requests.get(
+                KNOT_GATT + "/async-data",
+                auth=requests.auth.HTTPBasicAuth(KNOT_USER, KNOT_PASS),
+                timeout=20,
+            )
+            raw.raise_for_status()
+            text = raw.content.decode("utf-8", "replace")
+        except Exception as exc:
+            log.warning("BM6 GATT async-data read failed: %s", exc)
+            return
+        for state_key, mac, pdev, keep, retain_fn in active_reads:
+            meta = _bm6_gatt_meta.setdefault(
+                state_key, {"last_notif": None, "stale_cycles": 0}
+            )
+            last, notif_key = _extract_bm6_async_frame(text, pdev, mac)
+            if last is None:
+                meta["stale_cycles"] += 1
+                log.info("BM6 GATT (%s): no voltage notification in buffer", state_key)
+                if meta["stale_cycles"] >= 2:
+                    try:
+                        _gatt_post("/disconnect", {"pdev": pdev})
+                    except Exception:
+                        pass
+                    meta["stale_cycles"] = 0
                 continue
-            if dec.startswith("d15507"):
-                b = bytes.fromhex(dec)
-                if ((b[7] << 8) | b[8]) > 0:
-                    last = b
-        if last is not None:
+            if notif_key and notif_key != ("", "") and meta["last_notif"] == notif_key:
+                meta["stale_cycles"] += 1
+                log.info("BM6 GATT (%s): no new notification since %s",
+                         state_key, notif_key[1] or notif_key[0])
+                if meta["stale_cycles"] >= 2:
+                    try:
+                        _gatt_post("/disconnect", {"pdev": pdev})
+                    except Exception:
+                        pass
+                    meta["stale_cycles"] = 0
+                continue
+            meta["last_notif"] = notif_key if notif_key != ("", "") else None
+            meta["stale_cycles"] = 0
             temp = -last[4] if last[3] == 1 else last[4]
             state = last[5]
             soc = last[6]
             volt = ((last[7] << 8) | last[8]) / 100.0
             now = datetime.now().strftime("%H:%M:%S")
-            _bm6_keep["voltage_gatt"] = {"value": round(volt, 2), "seen": now,
-                                         "seen_iso": datetime.now().isoformat(timespec="seconds")}
+            keep["voltage_gatt"] = {
+                "value": round(volt, 2),
+                "seen": now,
+                "seen_iso": datetime.now().isoformat(timespec="seconds"),
+            }
             for k, v in (("soc", soc), ("temperature", temp),
-                        ("state", BM6_STATES.get(state, "Unknown (%d)" % state)),
-                        ("state_code", state)):
-                _bm6_keep[k] = {"value": v, "seen": now, "src": "gatt"}
-            log.info("BM6 GATT: %.2fV %s°C SoC %s%% stato %s", volt, temp, soc,
-                     BM6_STATES.get(state, state))
-        else:
-            log.info("BM6 GATT: nessuna notifica con voltaggio nel buffer")
-    except Exception as exc:
-        log.warning("GATT BM6 fallito: %s", exc)
+                         ("state", BM6_STATES.get(state, "Unknown (%d)" % state)),
+                         ("state_code", state)):
+                keep[k] = {"value": v, "seen": now, "src": "gatt"}
+            if isinstance(_state.get(state_key), dict):
+                _state[state_key] = retain_fn(_state[state_key])
+            log.info("BM6 GATT (%s): %.2fV %s deg C SoC %s%% state %s",
+                     state_key, volt, temp, soc, BM6_STATES.get(state, state))
 
 
 def fetch_bl917():
@@ -1922,11 +2081,13 @@ def fetch_devices():
     try:
         selected = _selected_ble_macs()
         devices = None
+        configured_bm6 = [m for m in (BM6_MAC, BM6_MOTORE_MAC) if m]
         if selected:
-# periodic .id re-discovery (they change on KNOT reboot)
+            poll_macs = list(dict.fromkeys(selected + configured_bm6))
+            # periodic .id re-discovery (they change on KNOT reboot)
             now = time.time()
             if now - _ble_id_cache_ts > _BLE_ID_RESCAN or \
-                    not all(m in _ble_id_cache for m in selected):
+                    not all(m in _ble_id_cache for m in poll_macs):
                 r = requests.get(
                     KNOT_URL,
                     auth=requests.auth.HTTPBasicAuth(KNOT_USER, KNOT_PASS),
@@ -1937,7 +2098,7 @@ def fetch_devices():
                                  for d in r.json() if d.get(".id")}
                 _ble_id_cache_ts = now
             devices = []
-            for m in selected:
+            for m in poll_macs:
                 dev_id = _ble_id_cache.get(m)
                 if not dev_id:
                     continue    # not (anymore) seen by the KNOT
@@ -1948,8 +2109,8 @@ def fetch_devices():
                 )
                 if r.status_code == 200:
                     devices.append(r.json())
-# per-device GETs do not carry the persist field: selected devices
-# are by definition the wanted ones
+            # per-device GETs do not carry the persist field: selected devices
+            # are by definition the wanted ones
             by_mac = {d.get("address", "").upper(): d for d in devices}
         else:
             r = requests.get(
@@ -1958,12 +2119,20 @@ def fetch_devices():
                 timeout=10,
             )
             r.raise_for_status()
-            devices = [d for d in r.json() if d.get("persist") == "true"]
+            devices = [
+                d for d in r.json()
+                if d.get("persist") == "true"
+                or d.get("address", "").upper() in configured_bm6
+            ]
             by_mac = {d.get("address", "").upper(): d for d in devices}
-        if BM6_MAC in by_mac:
+        if BM6_MAC and BM6_MAC in by_mac:
             _state["bm6"] = _bm6_retain(parse_bm6(by_mac[BM6_MAC]))
         else:
             _state["bm6"] = None
+        if BM6_MOTORE_MAC and BM6_MOTORE_MAC in by_mac:
+            _state["bm6_motore"] = _bm6_motore_retain(parse_bm6(by_mac[BM6_MOTORE_MAC]))
+        else:
+            _state["bm6_motore"] = None
 # with BL917 enabled the MPPT data arrives from the cloud thread:
 # do not overwrite it with the BLE parser (same MAC, same device)
         if not BL917_ENABLED:
@@ -2188,7 +2357,11 @@ app = Flask(__name__)
 URL_PREFIX_ALIAS = os.environ.get("URL_PREFIX_ALIAS") or "/nautilus"
 # boat name shown in the dashboard
 BOAT_NAME = os.environ.get("BOAT_NAME", "Nautilus")
-VERSION = "1.36.11"
+VERSION = "1.37.0"
+
+
+def _bm6_motore_label():
+    return BM6_MOTORE_LABEL or f"BM6-{BOAT_NAME}VOLVO"
 
 
 @app.route("/api/data")
@@ -2196,6 +2369,8 @@ VERSION = "1.36.11"
 @app.route(URL_PREFIX_ALIAS + "/api/data")
 def api_data():
     _state["version"] = VERSION
+    _state["bm6_motore_enabled"] = bool(BM6_MOTORE_MAC)
+    _state["bm6_motore_label"] = _bm6_motore_label() if BM6_MOTORE_MAC else ""
     _state["data_usage"] = data_usage_summary()
     _state["eco_mode"] = _eco_mode()
     if not (_state.get("gps") or {}).get("valid"):
@@ -2219,8 +2394,11 @@ def api_data():
 @app.route(URL_PREFIX_ALIAS + "/")
 @app.route(URL_PREFIX_ALIAS)
 def dashboard():
+    motore_style = "" if BM6_MOTORE_MAC else ' style="display:none"'
     return (DASHBOARD_HTML
             .replace("{{BOAT}}", BOAT_NAME)
+            .replace("{{BM6_MOTORE_LABEL}}", _bm6_motore_label())
+            .replace("{{BM6_MOTORE_STYLE}}", motore_style)
             .replace("__DU_POLL_MIN__", str(max(1, DATA_USAGE_POLL_SECONDS // 60))))
 
 
@@ -2480,7 +2658,7 @@ def api_ble_devices():
 @app.route(URL_PREFIX_ALIAS + "/api/ble/devices/<mac>", methods=["POST"])
 def api_ble_device_update(mac):
     """Rename a BLE peripheral or change its persistence on the KNOT."""
-    global _bm6_dev_name
+    global _bm6_dev_name, _bm6_motore_dev_name
     if not re.fullmatch(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}", mac):
         return jsonify({"error": "invalid MAC address"}), 400
     body = request.get_json(silent=True) or {}
@@ -2512,8 +2690,11 @@ def api_ble_device_update(mac):
         payload = {"numbers": device[".id"], **updates}
         r = requests.post(KNOT_URL + "/set", auth=auth, timeout=15, json=payload)
         r.raise_for_status()
-        if "name" in updates and mac.upper() == BM6_MAC:
-            _bm6_dev_name = None
+        if "name" in updates:
+            if mac.upper() == BM6_MAC:
+                _bm6_dev_name = None
+            if BM6_MOTORE_MAC and mac.upper() == BM6_MOTORE_MAC:
+                _bm6_motore_dev_name = None
         return jsonify({"device": {
             "id": device[".id"],
             "mac": mac.upper(),
@@ -2787,6 +2968,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </header>
 <div class="grid">
   <div class="card" id="bm6"></div>
+  <div class="card" id="bm6-motore"{{BM6_MOTORE_STYLE}}></div>
   <div class="card" id="mppt"></div>
   <div class="card" id="shunt" style="display:none"></div>
   <div class="card" id="gps"></div>
@@ -2800,55 +2982,40 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 function esc(s) { return String(s ?? "—").replace(/[&<>"]/g, c => ({"&":"&"+"#38;","<":"&"+"#60;",">":"&"+"#62;",'"':"&"+"#34;"}[c])); }
 function chipClass(v) { if (v == null) return "idle"; return v > 12.8 || (v > 24 && v < 26) || (v > 48 && v < 55) ? "ok" : (v > 10.5 && v < 13) || v > 40 ? "warn" : "bad"; }
 
-async function refresh() {
-  let d;
-  try {
-    d = await (await fetch("api/data")).json();
-  } catch (e) {
-    document.getElementById("status").textContent = "endpoint unreachable";
-    document.getElementById("status").className = "err";
+function renderBm6Card(el, b, title) {
+  if (!el) return;
+  if (!b) {
+    el.innerHTML = "<h2>🔋 " + esc(title) + "</h2><div class='note'>Device not seen by the KNOT.</div>";
     return;
   }
-  const st = document.getElementById("status");
-  st.className = d.source_ok ? "" : "err";
-  st.textContent = (d.source_ok ? "KNOT online" : "KNOT offline") +
-    " · updated " + (d.last_poll || "—") + " " + (d.tz_label || "");
-  document.getElementById("version").textContent = d.version ? "v" + d.version : "";
-
-  // ---- BM6 ----
-  const b = d.bm6;
-  const bm6 = document.getElementById("bm6");
-  if (!b) {
-    bm6.innerHTML = "<h2>BM6-{{BOAT}}</h2><div class='note'>Device not seen by the KNOT.</div>";
+  const cls = chipClass(b.voltage);
+  // SoC and state shown: when available, the estimate from the battery profile (soc_est);
+  // the BM6 firmware SoC/state is calibrated for automotive lead-acid batteries and
+  // reports nonsense on LiFePO4 (12% on a full battery, "low voltage" at 13.6V).
+  const soc = b.soc_est != null ? b.soc_est : b.soc;
+  let stTxt;
+  if (b.soc_est != null) {
+    stTxt = b.state_code === 2 ? "Charging" : (b.soc_est >= 20 ? "OK" : "Low voltage");
   } else {
-    const cls = chipClass(b.voltage);
-    // SoC and state shown: when available, the estimate from the battery profile (soc_est);
-    // the BM6 firmware SoC/state is calibrated for automotive lead-acid batteries and
-    // reports nonsense on LiFePO4 (12% on a full battery, "low voltage" at 13.6V).
-    const soc = b.soc_est != null ? b.soc_est : b.soc;
-    let stTxt;
-    if (b.soc_est != null) {
-      stTxt = b.state_code === 2 ? "Charging" : (b.soc_est >= 20 ? "OK" : "Low voltage");
-    } else {
-      stTxt = b.state ? b.state : "n/a";
-    }
-    const vTxt = b.voltage != null ? b.voltage.toFixed(2) : "—";
-    // BM6 signal: green while the last GATT read is fresh, red when the sensor
-    // has stopped transmitting (see gatt_age_s from the backend)
-    let sigChip = "";
-    if (b.signal_ok === true) {
-      sigChip = " <span class='chip ok'>signal OK</span>";
-    } else if (b.signal_ok === false) {
-      const ageMin = b.gatt_age_s != null ? Math.round(b.gatt_age_s / 60) : "—";
-      sigChip = " <span class='chip bad'>SIGNAL LOST · last data " + ageMin + " min ago</span>";
-    }
-    const vNote = b.voltage == null
-      ? "<div class='note'>Voltage not yet read via GATT: connecting to the BM6…</div>"
-      : (b.voltage_source === "gatt"
-          ? "<div class='note'>Measured via GATT (direct sensor read every 2 min): iBeacon advertisement = beacon ID only; adv frame temperature/SoC unreliable.</div>"
-          : "");
-    bm6.innerHTML = `
-      <h2>🔋 BM6-{{BOAT}} <span class="chip ${cls}">${b.voltage != null ? b.voltage.toFixed(2) + " V" : "n/a"}</span>${sigChip}</h2>
+    stTxt = b.state ? b.state : "n/a";
+  }
+  const vTxt = b.voltage != null ? b.voltage.toFixed(2) : "—";
+  // BM6 signal: green while the last GATT read is fresh, red when the sensor
+  // has stopped transmitting (see gatt_age_s from the backend)
+  let sigChip = "";
+  if (b.signal_ok === true) {
+    sigChip = " <span class='chip ok'>signal OK</span>";
+  } else if (b.signal_ok === false) {
+    const ageMin = b.gatt_age_s != null ? Math.round(b.gatt_age_s / 60) : "—";
+    sigChip = " <span class='chip bad'>SIGNAL LOST · last data " + ageMin + " min ago</span>";
+  }
+  const vNote = b.voltage == null
+    ? "<div class='note'>Voltage not yet read via GATT: connecting to the BM6…</div>"
+    : (b.voltage_source === "gatt"
+        ? "<div class='note'>Measured via GATT (direct sensor read): iBeacon advertisement = beacon ID only; adv frame temperature/SoC unreliable.</div>"
+        : "<div class='note'>Fallback from BLE advertisement (GATT direct read pending).</div>");
+  el.innerHTML = `
+      <h2>🔋 ${esc(title)} <span class="chip ${cls}">${b.voltage != null ? b.voltage.toFixed(2) + " V" : "n/a"}</span>${sigChip}</h2>
       <div class="main-val">${vTxt} <small>V</small></div>
       <div class="metrics">
         <div class="metric"><div class="k">SoC${b.soc_est != null ? " (est.)" : ""}</div><div class="v">${b.soc_est != null ? esc(b.soc_est) : (b.soc != null ? esc(b.soc) : "—")} %</div></div>
@@ -2866,6 +3033,33 @@ async function refresh() {
         <div class="row">Frames: ${b.frames && b.frames.length ? b.frames.join(", ") : "none"}${b.cached_fields_seen ? " · encrypted data seen at " + esc(b.cached_fields_seen) : ""}</div>
         ${b.soc_est != null && b.soc != null ? `<div class="row">SoC reported by sensor: ${esc(b.soc)}% (firmware calibrated for lead-acid: may be unreliable for LiFePO4)</div>` : ""}
       </div>`;
+}
+
+async function refresh() {
+  let d;
+  try {
+    d = await (await fetch("api/data")).json();
+  } catch (e) {
+    document.getElementById("status").textContent = "endpoint unreachable";
+    document.getElementById("status").className = "err";
+    return;
+  }
+  const st = document.getElementById("status");
+  st.className = d.source_ok ? "" : "err";
+  st.textContent = (d.source_ok ? "KNOT online" : "KNOT offline") +
+    " · updated " + (d.last_poll || "—") + " " + (d.tz_label || "");
+  document.getElementById("version").textContent = d.version ? "v" + d.version : "";
+
+  // ---- BM6 ----
+  renderBm6Card(document.getElementById("bm6"), d.bm6, "BM6-{{BOAT}}");
+  const bm6MotEl = document.getElementById("bm6-motore");
+  if (bm6MotEl) {
+    if (d.bm6_motore_enabled || d.bm6_motore) {
+      bm6MotEl.style.display = "";
+      renderBm6Card(bm6MotEl, d.bm6_motore, d.bm6_motore_label || "{{BM6_MOTORE_LABEL}}");
+    } else {
+      bm6MotEl.style.display = "none";
+    }
   }
 
   // ---- MPPT ----

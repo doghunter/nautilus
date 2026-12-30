@@ -16,7 +16,9 @@ management app (document archive + expense log): see [conticini/](conticini/).
 
 - **BM6 battery monitor** — real voltage, SoC, temperature and state via a
   persistent GATT connection through the KNOT (advertisements are also decoded,
-  but GATT values always win).
+  but GATT values always win). An optional second BM6 (`BM6_MOTORE_MAC`, e.g.
+  for an engine starter battery) gets its own staggered GATT read, `bm6_motore`
+  object in `/api/data`, and dedicated dashboard card (hidden when unconfigured).
 - **MPPT solar charger** (Power Queen / Lumiax BT-PQCC2430) — presence and RSSI;
   Modbus register reading is documented together with the current RouterOS
   limitation that blocks it.

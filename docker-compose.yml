@@ -1,5 +1,6 @@
 services:
   telemetry:
+    image: ${CONTAINER_NAME:-nautilus-telemetry}:1.37.0
     build: .
     container_name: ${CONTAINER_NAME:-nautilus-telemetry}
     restart: always
@@ -13,6 +14,10 @@ services:
       - BM6_MAC=${BM6_MAC:-}
       - BM6_BATTERY_TYPE=${BM6_BATTERY_TYPE:-}
       - BM6_TEMP_OFFSET=${BM6_TEMP_OFFSET:-0}
+      - BM6_MOTORE_MAC=${BM6_MOTORE_MAC:-}
+      - BM6_MOTORE_LABEL=${BM6_MOTORE_LABEL:-}
+      - BM6_MOTORE_BATTERY_TYPE=${BM6_MOTORE_BATTERY_TYPE:-}
+      - BM6_MOTORE_TEMP_OFFSET=${BM6_MOTORE_TEMP_OFFSET:-0}
       - MPPT_MAC=${MPPT_MAC:-}
       - CONTICINI_BASE=${CONTICINI_BASE:-}
       - URL_PREFIX_ALIAS=${URL_PREFIX_ALIAS:-}

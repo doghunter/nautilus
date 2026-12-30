@@ -70,6 +70,16 @@ The GATT connection is persistent: the BM6 keeps notifying while connected. The
 app reuses the connection and re-issues the command each cycle (idempotent).
 GATT values always take precedence and are never overwritten by ADV data.
 
+When a second BM6 is configured via `BM6_MOTORE_MAC` (e.g. an engine starter
+battery), `fetch_bm6_gatt()` staggers BLE central operations across the two
+peripherals, shares a single `/connections/async-data` read, and filters `fff4`
+notifications strictly by `pdev` so the two sensors never mix readings. Its
+state is exposed as `bm6_motore` in `/api/data` and rendered in a dedicated
+dashboard card (`BM6_MOTORE_LABEL`, default `BM6-<BOAT_NAME>VOLVO`; hidden when
+`BM6_MOTORE_MAC` is empty). `BM6_MOTORE_BATTERY_TYPE` defaults to empty so a
+lead-acid/AGM starter battery keeps its native sensor SoC even when the house
+bank uses `BM6_BATTERY_TYPE=lifepo4`.
+
 Note: the BM6 temperature measures the internal chip, not ambient air. The
 dashboard labels it "CPU temperature".
 
@@ -118,6 +128,10 @@ All configuration is via environment variables (see `.env.example`):
 | `BM6_MAC` / `MPPT_MAC` | yes | MAC addresses of the BLE sensors |
 | `BM6_BATTERY_TYPE` | no | Battery chemistry for the rest-voltage SoC estimate (`lifepo4`, `agm`, `fla`). When set, the dashboard shows the voltage-derived estimate instead of the BM6 firmware SoC (calibrated for lead-acid, meaningless on LiFePO4) |
 | `BM6_TEMP_OFFSET` | no | Degrees Celsius added to the BM6 chip temperature (the chip self-heats above ambient). Example: `-18` for a chip reading 38 deg C when ambient is 20 deg C. Default `0` = no correction |
+| `BM6_MOTORE_MAC` | no | Optional second BM6 MAC (e.g. engine starter battery); hidden when unset |
+| `BM6_MOTORE_LABEL` | no | Optional title for the second BM6 card (default `BM6-<BOAT_NAME>VOLVO`) |
+| `BM6_MOTORE_BATTERY_TYPE` | no | Optional chemistry curve for the second BM6 (default empty = native sensor SoC) |
+| `BM6_MOTORE_TEMP_OFFSET` | no | Temperature offset in °C for the second BM6 (default `0`) |
 | `BOAT_NAME` | no | Boat name shown in the dashboard (default "Nautilus") |
 | `URL_PREFIX_ALIAS` | no | Alternative URL prefix for the dashboard (default `/nautilus`) |
 | `INTERNAL_TOKEN` | no | Shared token for the position-history backend APIs |
